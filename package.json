@@ -16,7 +16,7 @@
     "@cloudflare/workers-oauth-provider": "^0.0.5",
     "@modelcontextprotocol/sdk": "^1.12.1",
     "@workos-inc/node": "^7.52.0",
-    "agents": "^0.0.94",
+    "agents": "^0.3.10",
     "jose": "^6.0.11",
     "zod": "^3.25.36"
   },
