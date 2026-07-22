@@ -14,16 +14,28 @@ interface OAuthRequest {
 }
 
 // The pending authorization request is stored server-side and referenced by an
-// opaque, unguessable transaction id. The transaction id also gets bound to the
-// initiating browser via an HttpOnly cookie so the /callback can only be
+// opaque, unguessable transaction id. The transaction is additionally bound to
+// the initiating browser via an HttpOnly cookie, so the /callback can only be
 // completed by the same browser that started /authorize.
-const LOGIN_TXN_COOKIE = 'mcp_login_txn';
+//
+// The cookie carries a stable, long-lived per-browser "binding id" rather than
+// the transaction id itself. This lets multiple concurrent login flows in the
+// same browser coexist: every transaction records the binding id of the browser
+// that created it, and the callback checks the cookie against the transaction's
+// recorded binding id instead of a single overwritable value.
+const LOGIN_BINDING_COOKIE = 'mcp_login_binding';
 const LOGIN_TXN_TTL_SECONDS = 600;
+const RANDOM_ID_PATTERN = /^[0-9a-f]{64}$/;
 
-function generateTxnId(): string {
+function generateRandomId(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   return [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+interface LoginTxn {
+  req: OAuthRequest;
+  bindingId: string;
 }
 
 function getCookie(request: Request, name: string): string | null {
@@ -59,11 +71,19 @@ export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
         return new Response('Invalid request', { status: 400 });
       }
 
+      // Reuse the browser's existing binding cookie when present so that
+      // overlapping login flows in the same browser do not clobber each other;
+      // otherwise mint a fresh one.
+      const existingBinding = getCookie(request, LOGIN_BINDING_COOKIE);
+      const bindingId =
+        existingBinding && RANDOM_ID_PATTERN.test(existingBinding) ? existingBinding : generateRandomId();
+
       // Persist the pending request server-side and reference it by an opaque
       // random transaction id. The id is never used to reconstruct trust on its
       // own: the /callback additionally requires the matching browser cookie.
-      const txnId = generateTxnId();
-      await env.OAUTH_KV.put(`login_txn:${txnId}`, JSON.stringify(oauthReqInfo), {
+      const txnId = generateRandomId();
+      const txn: LoginTxn = { req: oauthReqInfo, bindingId };
+      await env.OAUTH_KV.put(`login_txn:${txnId}`, JSON.stringify(txn), {
         expirationTtl: LOGIN_TXN_TTL_SECONDS,
       });
 
@@ -82,7 +102,7 @@ export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
         status: 302,
         headers: {
           Location: authUrl,
-          'Set-Cookie': `${LOGIN_TXN_COOKIE}=${txnId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${LOGIN_TXN_TTL_SECONDS}`,
+          'Set-Cookie': `${LOGIN_BINDING_COOKIE}=${bindingId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${LOGIN_TXN_TTL_SECONDS}`,
         },
       });
     }
@@ -95,22 +115,20 @@ export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
         return new Response('Missing code or state', { status: 400 });
       }
 
-      // Bind the callback to the browser that initiated /authorize. A forged or
-      // replayed state cannot satisfy this because the attacker's cookie lives
-      // in the attacker's browser, not the victim's.
-      const cookieTxn = getCookie(request, LOGIN_TXN_COOKIE);
-      if (!cookieTxn || !timingSafeEqual(cookieTxn, state)) {
-        return new Response('Invalid or missing login session', { status: 400 });
-      }
-
       // Look up the pending request server-side; never trust the client's blob.
       const stored = await env.OAUTH_KV.get(`login_txn:${state}`);
       if (!stored) {
         return new Response('Unknown or expired login session', { status: 400 });
       }
-      // Single-use: consume the transaction so it cannot be replayed.
-      await env.OAUTH_KV.delete(`login_txn:${state}`);
-      const oauthReqInfo = JSON.parse(stored) as OAuthRequest;
+      const { req: oauthReqInfo, bindingId } = JSON.parse(stored) as LoginTxn;
+
+      // Bind the callback to the browser that initiated /authorize. A forged or
+      // replayed state cannot satisfy this because the attacker's binding cookie
+      // lives in the attacker's browser, not the victim's.
+      const bindingCookie = getCookie(request, LOGIN_BINDING_COOKIE);
+      if (!bindingCookie || !bindingId || !timingSafeEqual(bindingCookie, bindingId)) {
+        return new Response('Invalid or missing login session', { status: 400 });
+      }
 
       try {
         const response = await workos.userManagement.authenticateWithCode({
@@ -139,6 +157,11 @@ export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
             email: user.email,
           },
         });
+
+        // Consume the transaction only after the exchange succeeds, so a
+        // transient downstream failure leaves it available for a retry rather
+        // than forcing the user to restart the login flow.
+        await env.OAUTH_KV.delete(`login_txn:${state}`);
 
         console.log('OAuth complete, redirecting to:', redirectTo);
         return Response.redirect(redirectTo);
