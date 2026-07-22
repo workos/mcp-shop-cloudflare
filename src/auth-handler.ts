@@ -13,6 +13,39 @@ interface OAuthRequest {
   codeChallengeMethod: string;
 }
 
+// The pending authorization request is stored server-side and referenced by an
+// opaque, unguessable transaction id. The transaction id also gets bound to the
+// initiating browser via an HttpOnly cookie so the /callback can only be
+// completed by the same browser that started /authorize.
+const LOGIN_TXN_COOKIE = 'mcp_login_txn';
+const LOGIN_TXN_TTL_SECONDS = 600;
+
+function generateTxnId(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function getCookie(request: Request, name: string): string | null {
+  const header = request.headers.get('Cookie');
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) return rest.join('=');
+  }
+  return null;
+}
+
+// Constant-time comparison to avoid leaking the transaction id via timing.
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < a.length; i++) {
+    mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return mismatch === 0;
+}
+
 export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
   async fetch(request: Request, env: Env & { OAUTH_PROVIDER: any }): Promise<Response> {
     const workos = new WorkOS(env.WORKOS_API_KEY);
@@ -26,16 +59,32 @@ export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
         return new Response('Invalid request', { status: 400 });
       }
 
-      // Create WorkOS authorization URL
+      // Persist the pending request server-side and reference it by an opaque
+      // random transaction id. The id is never used to reconstruct trust on its
+      // own: the /callback additionally requires the matching browser cookie.
+      const txnId = generateTxnId();
+      await env.OAUTH_KV.put(`login_txn:${txnId}`, JSON.stringify(oauthReqInfo), {
+        expirationTtl: LOGIN_TXN_TTL_SECONDS,
+      });
+
+      // Create WorkOS authorization URL. Only the opaque transaction id travels
+      // through the IdP, so the state parameter can no longer be forged into an
+      // arbitrary client/redirect/PKCE request.
       const authUrl = workos.userManagement.getAuthorizationUrl({
         provider: 'authkit',
         clientId: env.WORKOS_CLIENT_ID,
         redirectUri: new URL('/callback', url.origin).href,
-        state: btoa(JSON.stringify(oauthReqInfo)), // Store OAuth request in state
+        state: txnId,
       });
 
-      console.log('Redirecting to WorkOS:', authUrl);
-      return Response.redirect(authUrl);
+      console.log('Redirecting to WorkOS');
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: authUrl,
+          'Set-Cookie': `${LOGIN_TXN_COOKIE}=${txnId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${LOGIN_TXN_TTL_SECONDS}`,
+        },
+      });
     }
 
     if (url.pathname === '/callback') {
@@ -46,8 +95,22 @@ export const AuthHandler: ExportedHandler<Env & { OAUTH_PROVIDER: any }> = {
         return new Response('Missing code or state', { status: 400 });
       }
 
-      // Decode the OAuth request info
-      const oauthReqInfo = JSON.parse(atob(state));
+      // Bind the callback to the browser that initiated /authorize. A forged or
+      // replayed state cannot satisfy this because the attacker's cookie lives
+      // in the attacker's browser, not the victim's.
+      const cookieTxn = getCookie(request, LOGIN_TXN_COOKIE);
+      if (!cookieTxn || !timingSafeEqual(cookieTxn, state)) {
+        return new Response('Invalid or missing login session', { status: 400 });
+      }
+
+      // Look up the pending request server-side; never trust the client's blob.
+      const stored = await env.OAUTH_KV.get(`login_txn:${state}`);
+      if (!stored) {
+        return new Response('Unknown or expired login session', { status: 400 });
+      }
+      // Single-use: consume the transaction so it cannot be replayed.
+      await env.OAUTH_KV.delete(`login_txn:${state}`);
+      const oauthReqInfo = JSON.parse(stored) as OAuthRequest;
 
       try {
         const response = await workos.userManagement.authenticateWithCode({
